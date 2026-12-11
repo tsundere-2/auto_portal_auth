@@ -291,6 +291,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "watchdog": {
         "interval": 60,         # 常驻看门狗的检查间隔（秒）
         "stale_seconds": 180,   # 状态文件超过该秒数没更新 = 进程卡死，强制重启
+        "spawn_grace": 180,     # 刚拉起的进程宽限（秒）：首轮认证还没写完心跳时
+                                # 不判卡死，避免"刚起来就被杀"（实测 12-10 事故）
         "restart_backoff": 30,  # 两次重启之间的最小间隔（秒），避免疯狂重启
         "max_restarts_per_hour": 20,   # 每小时最多重启几次（防止启动即崩的死循环刷屏）
     },
@@ -1564,11 +1566,29 @@ class AuthTrigger:
         if not status.portal_url:
             return False
 
+        # 认证是否成功的判据要"双通道"：
+        #   1) 网关视角（getOnlineUserInfo，IP 直连，不依赖 DNS）—— 快且准
+        #   2) Internet 探测（可能因唤醒后 DNS 未就绪而误判失败）
+        # 只看 (2) 会把"其实已经连上"误判成失败，然后重试到熔断并弹窗
+        # （实测 12-11：点击后 15 秒内 DNS 没好，连判 3 次失败）。
+        portal_url_for_verify = status.portal_url
+
+        def _verified() -> bool:
+            try:
+                if self.ruijie_online_confirmed(portal_url_for_verify):
+                    return True
+            except Exception:
+                pass
+            try:
+                return self.checker.is_online()
+            except Exception:
+                return False
+
         result = None
         try:
             raw = clicker.click(
                 status.portal_url,
-                verify=lambda: self.checker.is_online(),
+                verify=_verified,
             )
         except Exception as exc:
             LOG.warning("自动点击过程异常: %s", exc)
@@ -1587,8 +1607,7 @@ class AuthTrigger:
             try:
                 fb = portal_autoclick.PortalAutoClicker(self.cfg)
                 if fb.available:
-                    raw2 = fb.click(status.portal_url,
-                                    verify=lambda: self.checker.is_online())
+                    raw2 = fb.click(status.portal_url, verify=_verified)
                     r2 = _as_autoclick_result(raw2)
                     if r2 and r2.success:
                         result = r2
@@ -1799,6 +1818,44 @@ class AuthTrigger:
                 item["name"] = names.get(item["value"], "")
             LOG.debug("锐捷服务列表: %s", [i["value"] for i in services])
         return services
+
+    def ruijie_online_confirmed(self, portal_url: str) -> bool:
+        """问网关"我现在在线吗"——比 Internet 探测更可靠的认证判据。
+
+        为什么需要它（实测 12-11）：
+            点击认证按钮后网关其实已经接受了，但唤醒后 DNS 往往还没恢复，
+            is_online() 的 HTTP 探测全失败 -> 误判"点击无效" -> 重试 3 次 ->
+            触发熔断 -> 弹浏览器让用户手动。实际网关早就说在线了。
+
+        getOnlineUserInfo 返回 result=success 且 userIndex 非空，即已在网。
+        这是 IP 直连请求，不依赖 DNS，点击后 1~2 秒就能给结论。
+        """
+        if not portal_url:
+            return False
+        try:
+            url = urljoin(portal_url, "InterFace.do?method=getOnlineUserInfo")
+            body = "queryString=" + _js_encode(
+                _js_encode(urlparse(portal_url).query))
+            resp = self.checker._session.post(
+                url, data=body.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Referer": portal_url,
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+                timeout=self.checker._timeout(), allow_redirects=False)
+            text = (resp.content or b"").decode("utf-8", "replace")
+            info = json.loads(text)
+        except Exception as exc:
+            LOG.debug("查询网关在线状态失败: %s", exc)
+            return False
+        if not isinstance(info, dict):
+            return False
+        online = bool(info.get("userIndex")) and             str(info.get("result") or "").lower() == "success"
+        if online:
+            LOG.debug("网关确认已在线: %s (%s)", info.get("userName"),
+                      info.get("userIp"))
+        return online
 
     def ruijie_login(self, status: NetStatus, verify_seconds: Optional[float] = None,
                      skip_verify: bool = False) -> bool:
@@ -2735,6 +2792,31 @@ class AutoPortalAuth:
             cfg.get("app.portal_cache_file", "data/last_portal.json"))
         self._portal_cache = self._load_portal_cache()
 
+    def write_heartbeat(self) -> None:
+        """立刻写一次"我还活着"的心跳。
+
+        必须在 __init__ 之后、跑首次探测之前调用：看门狗读的是 state.json，
+        如果还是上一个进程留下的时间戳，会算出巨大的 age 而误判卡死
+        （实测 12-10 新进程启动 7 秒就被杀）。
+        """
+        path = self.state_path
+        payload = {
+            "state": "starting",
+            "detail": "进程已启动，正在首次检测",
+            "checked_at": now_iso(),
+            "heartbeat": now_iso(),
+            "version": __version__,
+            "pid": os.getpid(),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            LOG.debug("写入启动心跳失败: %s", exc)
+
     # ---- 生命周期 ---------------------------------------------------------
     def install_signals(self) -> None:
         def handler(signum, _frame):
@@ -2771,6 +2853,10 @@ class AutoPortalAuth:
         else:
             LOG.warning("自动点击: 配置已开启但不可用 —— %s", clicker.unavailable_reason())
         LOG.info("=" * 68)
+
+        # 先写一次心跳：告诉看门狗"我起来了，别把我当卡死"。
+        # 必须在首次探测之前，因为首次探测可能因认证而耗上十几秒。
+        self.write_heartbeat()
 
         # 独立唤醒抢连线程：与主循环解耦，醒来第一时间动作
         try:
@@ -4062,7 +4148,13 @@ def cmd_watchdog_loop(cfg: Config, args) -> int:
 
     LOG.info("常驻看门狗已启动 (pid=%s, 检查间隔=%.0fs, 卡死判定=%ss)",
              os.getpid(), interval, stale)
+    # 刚拉起/刚重启的进程给一段宽限期：它要跑完首次认证才会写心跳，
+    # 期间读到的 still 是"上一个进程"的 checked_at，很容易被误判成卡死
+    # （实测 12-10：11:04:58 拉起，11:05:05 就因"心跳 39309s"被杀，
+    #   而它当时正常在认证）。
+    spawn_grace = max(30.0, float(cfg.get("watchdog.spawn_grace", 180) or 180))
     last_spawn = 0.0
+    spawned_at: Dict[int, float] = {}
     restarts: List[float] = []
     try:
         while True:
@@ -4074,11 +4166,18 @@ def cmd_watchdog_loop(cfg: Config, args) -> int:
             # 2) 在，但心跳停了 -> 卡死（比如 sleep 在 native 调用里）
             if pid:
                 age = daemon_heartbeat_age(cfg)
-                if age is not None and age > stale:
+                started = spawned_at.get(pid)
+                young = started is not None and (now - started) < spawn_grace
+                if age is not None and age > stale and not young:
                     LOG.warning("守护进程疑似卡死 (pid=%s, 心跳已 %.0fs 未更新)，强制重启",
                                 pid, age)
                     _kill_pid(pid)
+                    spawned_at.pop(pid, None)
                     pid = None
+                elif young and age is not None and age > stale:
+                    # 新进程还没写第一次心跳，属于正常启动过程
+                    LOG.debug("守护进程刚启动 %.0fs（宽限 %.0fs），跳过快检",
+                              now - started, spawn_grace)
                 else:
                     LOG.debug("守护进程运行正常 (pid=%s, 心跳 %.0fs 前)", pid, age or 0)
 
@@ -4092,9 +4191,15 @@ def cmd_watchdog_loop(cfg: Config, args) -> int:
                     LOG.debug("看门狗重启退避中（还需 %.0fs）", backoff - (now - last_spawn))
                 else:
                     last_spawn = time.time()
-                    if start_daemon(cfg, getattr(args, "config", None),
-                                    retries=1, quiet=True):
+                    new_pid = start_daemon(cfg, getattr(args, "config", None),
+                                           retries=1, quiet=True)
+                    if new_pid:
                         restarts.append(last_spawn)
+                        spawned_at[new_pid] = last_spawn
+                        # 只保留最近几条，避免字典无限增长
+                        if len(spawned_at) > 8:
+                            for old_pid in sorted(spawned_at, key=spawned_at.get)[:-4]:
+                                spawned_at.pop(old_pid, None)
                     else:
                         LOG.error("看门狗拉起守护进程失败，%.0fs 后重试", backoff)
 

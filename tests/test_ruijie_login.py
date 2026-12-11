@@ -15,6 +15,7 @@ tests/test_ruijie_login.py —— 锐捷 ePortal 直连登录（不需要浏览�
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import tempfile
@@ -800,3 +801,121 @@ class TestCDPEngine(unittest.TestCase):
         import cdp_client
         self.assertTrue(hasattr(cdp_client, "Browser"))
         self.assertTrue(hasattr(cdp_client, "CDPSession"))
+
+
+class TestWatchdogNoFalseKill(unittest.TestCase):
+    """回归：看门狗不能把"刚拉起的进程"误判成卡死。
+
+    实测 12-10 事故：11:04:58 拉起 pid=19536，11:05:05 就被判
+    "心跳已 39309s 未更新"强杀 —— 而它当时正在正常认证。
+    原因是 state.json 里还是上一个进程的时间戳。
+    """
+
+    def test_new_process_writes_heartbeat_immediately(self):
+        tmp = Path(tempfile.mkdtemp(prefix="hb-"))
+        cfg = Config(data={
+            "app": {"state_file": "st.json", "stats_file": "s.json",
+                    "portal_cache_file": "p.json"},
+            "stats": {"enabled": False},
+        }, path=tmp / "c.yaml")
+        # 造出"上一个进程 11 小时前的心跳"
+        (tmp / "st.json").write_text(json.dumps({
+            "checked_at": "2026-12-09T23:46:00",
+            "heartbeat": "2026-12-09T23:46:00",
+            "pid": 99999,
+        }), encoding="utf-8")
+        self.assertGreater(app.daemon_heartbeat_age(cfg), 180,
+                           "旧心跳应被判为过期（复现事故前提）")
+
+        auth = app.AutoPortalAuth(cfg)
+        auth.write_heartbeat()
+        age = app.daemon_heartbeat_age(cfg)
+        self.assertIsNotNone(age)
+        self.assertLess(age, 5.0, "新进程写心跳后不应再被判卡死")
+
+    def test_heartbeat_records_own_pid(self):
+        tmp = Path(tempfile.mkdtemp(prefix="hb2-"))
+        cfg = Config(data={
+            "app": {"state_file": "st.json", "stats_file": "s.json",
+                    "portal_cache_file": "p.json"},
+            "stats": {"enabled": False},
+        }, path=tmp / "c.yaml")
+        auth = app.AutoPortalAuth(cfg)
+        auth.write_heartbeat()
+        data = json.loads((tmp / "st.json").read_text(encoding="utf-8"))
+        self.assertEqual(data.get("pid"), os.getpid())
+        self.assertIn("heartbeat", data)
+
+
+class TestGatewayOnlineJudgement(unittest.TestCase):
+    """认证成功判据要认网关，不能只靠 Internet 探测。
+
+    实测 12-11：点击后网关早就在线了，但唤醒时 DNS 没恢复，
+    is_online() 探测全失败 -> 误判"点击无效" -> 连试 3 次 -> 熔断 -> 弹窗。
+    网关判据 54ms 就能给出正确答案，应优先使用。
+    """
+
+    def test_gateway_confirms_online(self):
+        body = json.dumps({
+            "userIndex": "abc123_59.79.4.243_25124308",
+            "result": "success",
+            "message": "获取用户信息成功",
+            "userName": "25124308",
+            "userIp": "59.79.4.243",
+        }).encode("utf-8")
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        portal = f"http://127.0.0.1:{srv.server_address[1]}/eportal/index.jsp?wlanuserip=1.2.3.4"
+        try:
+            cfg = Config(data={"auth": {"auto_login": {"enabled": True}}},
+                         path=Path(tempfile.mkdtemp()) / "c.yaml")
+            checker = _FakeChecker(portal)
+            trigger = AuthTrigger(cfg, checker)
+            self.assertTrue(trigger.ruijie_online_confirmed(portal),
+                            "网关返回 success+userIndex 应判定为已在线")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_gateway_not_online_when_failed(self):
+        body = json.dumps({"userIndex": None, "result": "fail",
+                           "message": "用户未在线"}).encode("utf-8")
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        portal = f"http://127.0.0.1:{srv.server_address[1]}/eportal/index.jsp"
+        try:
+            cfg = Config(data={"auth": {"auto_login": {"enabled": True}}},
+                         path=Path(tempfile.mkdtemp()) / "c.yaml")
+            trigger = AuthTrigger(cfg, _FakeChecker(portal))
+            self.assertFalse(trigger.ruijie_online_confirmed(portal),
+                             "result=fail 时不能误判为在线")
+        finally:
+            srv.shutdown()
+            srv.server_close()

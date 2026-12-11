@@ -47,6 +47,77 @@ def find_edge() -> str:
     return ""
 
 
+def kill_edge_using_profile(profile_dir: str, log=None) -> int:
+    """杀掉正在使用指定 user-data-dir 的 Edge 进程。
+
+    为什么必须做（实测 12-10 事故）：
+        Edge 对同一 user-data-dir 是**单实例**的。第一次用该 profile 启动后，
+        若进程残留（例如守护进程被看门狗重启、但 Edge 没被清理），
+        第二次启动时新进程会立刻把请求转交给已有实例然后退出 ——
+        新分配的 --remote-debugging-port 永远不会监听，
+        表现为 "CDP 调试端口未就绪"，认证彻底失败。
+
+    注意：Windows 11 已移除 wmic，这里用 PowerShell/CIM 查询命令行。
+    返回被结束的进程数。
+    """
+    import os as _os
+    import subprocess as _sp
+    if not profile_dir:
+        return 0
+    abs_profile = _os.path.abspath(profile_dir)
+    # 安全护栏：绝不清理 Edge 默认用户配置目录（那是用户日常浏览器），
+    # 否则会把用户正在用的窗口一起杀掉。
+    low = abs_profile.lower().replace("\\", "/")
+    for risky in ("appdata/local/microsoft/edge/user data",
+                  "appdata/roaming/microsoft/edge"):
+        if risky in low:
+            if log:
+                log.warning("拒绝清理日常 Edge 配置目录（请改用专用 profile）: %s",
+                            abs_profile)
+            return 0
+    target = _os.path.normcase(abs_profile).rstrip("/\\")
+
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+        "Where-Object { $_.CommandLine -and "
+        "($_.CommandLine.ToLower().Contains('user-data-dir')) } | "
+        "ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }"
+    )
+    try:
+        out = _sp.check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            encoding="mbcs", errors="replace", timeout=25,
+            creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+    except Exception as exc:
+        if log:
+            log.debug("枚举 Edge 进程失败: %s", exc)
+        return 0
+
+    killed = 0
+    for line in out.splitlines():
+        line = line.strip()
+        if "|" not in line:
+            continue
+        pid_s, _, cmd = line.partition("|")
+        if "user-data-dir" not in cmd.lower():
+            continue
+        if target.lower() not in _os.path.normcase(cmd.lower()):
+            continue
+        try:
+            pid = int(pid_s.strip())
+        except ValueError:
+            continue
+        try:
+            _sp.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True,
+                    timeout=10, creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+            killed += 1
+        except Exception:
+            pass
+    if killed and log:
+        log.debug("已清理占用 profile 的 Edge 进程 %d 个", killed)
+    return killed
+
+
 class CDPClicker:
     """用 CDP 驱动 Edge 完成"填账号密码 + 勾条款 + 点连接"。"""
 
@@ -106,12 +177,36 @@ class CDPClicker:
             args.append("--headless=new")
         args.append("about:blank")
 
+        # 关键：同一 user-data-dir 只允许一个 Edge 实例。
+        # 若上次残留了占用该 profile 的 Edge，新进程会立刻退出、端口永不监听，
+        # 必须先清理（实测 12-10 认证失败就是这么来的）。
+        kill_edge_using_profile(self._profile, self.log)
+
+        timeout = float(self.cfg.get("browser_automation.cdp_start_timeout", 20))
         self.log.debug("启动浏览器(CDP): edge headless=%s port=%s", headless, port)
         self._proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL)
-        if not cdp_client.wait_port(port, timeout=float(
-                self.cfg.get("browser_automation.cdp_start_timeout", 20))):
-            raise RuntimeError("CDP 调试端口未就绪")
+        if not cdp_client.wait_port(port, timeout=timeout):
+            # 再清一次并换端口重试：可能是别的进程刚好抢了 profile
+            self.log.debug("首次启动端口未就绪，清理后重试一次")
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                pass
+            kill_edge_using_profile(self._profile, self.log)
+            import socket as _s
+            sock = _s.socket()
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            sock.close()
+            self._port = port
+            args = [a if not a.startswith("--remote-debugging-port=")
+                    else f"--remote-debugging-port={port}" for a in args]
+            self._proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+            if not cdp_client.wait_port(port, timeout=timeout):
+                raise RuntimeError("CDP 调试端口未就绪（已清理残留 Edge 并重试）")
         self._browser = cdp_client.Browser(port, timeout=15)
         self._page = self._browser.first_page()
         self.log.debug("CDP 已连接: %s", self._browser.browser_version)
@@ -336,7 +431,16 @@ class CDPClicker:
             self.log.debug("CDP 勾选条款失败: %s", exc)
 
     def _wait_verified(self, page, verify: Optional[Callable[[], bool]],
-                       timeout: float = 15.0) -> bool:
+                       timeout: Optional[float] = None) -> bool:
+        """等认证生效。
+
+        轮询间隔取 0.6 秒而不是 1 秒：网关判据（getOnlineUserInfo）通常
+        几十毫秒就能返回，点击后往往 1~2 秒内就能确认，
+        没必要按秒慢慢等（实测 12-11 之前固定等 15 秒才判失败）。
+        """
+        if timeout is None:
+            timeout = float(self.cfg.get(
+                "browser_automation.verify_timeout", 20.0))
         deadline = time.time() + timeout
         while time.time() < deadline:
             if verify:
@@ -345,7 +449,7 @@ class CDPClicker:
                         return True
                 except Exception:
                     pass
-            time.sleep(1.0)
+            time.sleep(0.6)
         return False
 
 
