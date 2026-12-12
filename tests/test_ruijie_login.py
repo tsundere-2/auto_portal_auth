@@ -919,3 +919,78 @@ class TestGatewayOnlineJudgement(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class TestCDPFormReady(unittest.TestCase):
+    """回归：必须等到服务名(net_access_type)就绪再填表点击。
+
+    实测 12-12 失败根因：CDP 在 readyState=interactive 就动手，
+    而锐捷的服务名是页面 JS 调 getServices 后异步写进隐藏域的，
+    那时还是空 —— 提交被网关判"服务不能为空"，点了也没用，
+    随后误判失败、重试、弹窗。
+
+    这里用本地页面模拟"1.5 秒后才填充服务名"。
+    """
+
+    PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>上网认证</title></head>
+<body><form>
+  <input type="text" id="username">
+  <input type="password" id="pwd">
+  <input type="hidden" id="net_access_type" value="">
+  <a id="loginLink" href="javascript:void(0)">登录</a>
+</form>
+<script>
+window.__svcFilled = false;
+setTimeout(function(){
+  document.getElementById('net_access_type').value = 'shu';
+  window.__svcFilled = true;
+}, 1500);
+</script></body></html>"""
+
+    def test_wait_ready_waits_for_service_name(self):
+        import portal_cdp
+        page_html = self.PAGE
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                b = page_html.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/eportal/index.jsp"
+        try:
+            if not portal_cdp.find_edge():
+                self.skipTest("未安装 Edge")
+            cfg = Config(data={
+                "app": {"stats_file": "s.json", "state_file": "st.json",
+                        "portal_cache_file": "p.json"},
+                "stats": {"enabled": False},
+                "browser_automation": {"enabled": True, "engine": "cdp",
+                                       "headless": True, "profile_dir": ""},
+            }, path=Path(tempfile.mkdtemp()) / "c.yaml")
+            c = portal_cdp.CDPClicker(cfg)
+            c._launch(True)
+            p = c._page
+            p.navigate(url, timeout=10)
+            t0 = time.time()
+            c._wait_ready(p, 12)
+            elapsed = time.time() - t0
+            svc = p.evaluate(
+                "(document.getElementById('net_access_type')||{}).value||''",
+                timeout=8)
+            self.assertEqual(svc, "shu",
+                             "必须等到服务名被 JS 填入后才返回")
+            self.assertGreater(elapsed, 1.0,
+                               "应当真的等待了异步填充（而不是立即返回）")
+            c.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()

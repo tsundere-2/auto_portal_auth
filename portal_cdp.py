@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -241,6 +242,7 @@ class CDPClicker:
         else:
             modes = [bool(headless)]
 
+        self._current_url = portal_url
         for hl in modes:
             res["headless"] = hl
             try:
@@ -250,6 +252,8 @@ class CDPClicker:
                 page.navigate(portal_url, timeout=float(
                     self.cfg.get("browser_automation.page_load_timeout", 20)))
                 self._wait_ready(page)
+                # 关键：先确保服务名有值，否则提交必被网关拒绝
+                self._ensure_service(page, portal_url)
                 self._fill_credentials(page)
 
                 ok = self._click_once(page, res)
@@ -276,24 +280,102 @@ class CDPClicker:
         return res
 
     def _wait_ready(self, page, timeout: float = 12.0) -> None:
-        """等 DOM 就绪即可，不等全部资源加载完成。
+        """等登录表单**真正可用**，而不只是 DOM 就绪。
 
-        Portal 页会引用外网图片/统计脚本，认证前必然加载不出来；
-        等 load 事件会白等（实测 45 秒仍未完成）。只要 document 已有
-        body 和登录表单就能干活。
+        为什么不能只看 readyState（实测 12-12 失败根因）：
+            锐捷页面的账号框/登录按钮是静态的，但隐藏域 net_access_type
+            （服务名）是页面加载后由 JS 调 getServices 异步填进去的。
+            只看 readyState=interactive 就动手，服务名还是空 ——
+            提交时网关判"服务不能为空"，点了也没用，然后误判失败、重试、弹窗。
+
+        另外要区分两种页面：
+          * 登录页：有 #loginLink / #net_access_type，需要填表点击
+          * 已在线页（标题常为"登录成功"）：没有这些元素，不该点击
         """
         deadline = time.time() + timeout
+        last = ""
         while time.time() < deadline:
             try:
-                state = page.evaluate("document.readyState")
-                if state in ("interactive", "complete"):
-                    # 再确认有 body（有的页面 interactive 时 body 还没建好）
-                    if page.evaluate("!!document.body"):
-                        return
+                info = page.evaluate("""
+                (function(){
+                  var lk=document.getElementById('loginLink');
+                  var na=document.getElementById('net_access_type');
+                  var u=document.getElementById('username');
+                  return {
+                    ready: document.readyState,
+                    body: !!document.body,
+                    login: !!lk,
+                    user: !!u,
+                    svc: na ? (na.value||'') : null,
+                    title: document.title || ''
+                  };
+                })()
+                """, timeout=6)
             except Exception:
-                pass
+                time.sleep(0.3)
+                continue
+
+            last = f"ready={info.get('ready')} login={info.get('login')} svc={info.get('svc')!r}"
+            if not info.get("body"):
+                time.sleep(0.3)
+                continue
+            # 已在线页：不再等
+            if not info.get("login") and "成功" in str(info.get("title") or ""):
+                self.log.debug("页面显示已在线（%s），跳过填表", info.get("title"))
+                return
+            # 登录页：要求账号框 + 登录按钮都在，且服务名已填（或元素根本不存在）
+            if info.get("login") and info.get("user"):
+                if info.get("svc"):
+                    return
+                # 服务名还是空：可能 getServices 还没回来，继续等
+                time.sleep(0.4)
+                continue
             time.sleep(0.3)
-        self.log.debug("DOM 就绪等待超时，继续尝试操作")
+        self.log.debug("登录表单就绪等待结束（%s），继续尝试", last)
+
+    def _ensure_service(self, page, portal_url: str) -> bool:
+        """确保 net_access_type（服务名）有值，为空就主动从 getServices 取。
+
+        锐捷提交时服务名为空会被网关直接拒绝（"ePortal上有多个服务,
+        服务不能为空"），这是点击无效的常见原因。
+        """
+        try:
+            has = page.evaluate(
+                "(function(){var e=document.getElementById('net_access_type');"
+                "return e ? (e.value||'') : null;})()", timeout=6)
+        except Exception:
+            return False
+        if has is None:
+            return False            # 页面上没有这个字段（不是登录页）
+        if has:
+            return True
+
+        services = []
+        try:
+            trig = _get_services_via_http(self.cfg, portal_url)
+            services = trig
+        except Exception as exc:
+            self.log.debug("获取服务列表失败: %s", exc)
+        if not services:
+            return False
+        value = str(services[0].get("value") or "")
+        if not value:
+            return False
+        try:
+            page.evaluate("""
+            (function(v){
+              var e=document.getElementById('net_access_type');
+              if(!e) return false;
+              e.value=v;
+              e.dispatchEvent(new Event('change',{bubbles:true}));
+              return true;
+            })(%s)
+            """ % _json_str(value), timeout=6)
+            self.log.info("已补齐服务名 net_access_type=%s（CDP）", value)
+            return True
+        except Exception as exc:
+            self.log.debug("写入服务名失败: %s", exc)
+            return False
 
     def _fill_credentials(self, page) -> int:
         """填账号密码（与 Selenium 版同语义：只填空的、可见的）。"""
@@ -325,8 +407,12 @@ class CDPClicker:
             n = page.evaluate(js) or 0
             if n:
                 self.log.info("已填写登录账号「%s」和密码（CDP）", user)
+            else:
+                # 不是登录页（例如"登录成功"页），没有可填字段，属正常
+                self.log.debug("CDP 未找到可填写的账号/密码框（可能已在网）")
             return int(n)
         except Exception as exc:
+            # 页面结构差异会让内联 JS 抛异常；不能让它中断整个流程
             self.log.debug("CDP 填表失败: %s", exc)
             return 0
 
@@ -345,6 +431,11 @@ class CDPClicker:
 
         # 勾选条款
         self._tick_terms(page)
+        # 兜底：有些页面点击前才填充服务名，这里再确认一次
+        try:
+            self._ensure_service(page, getattr(self, "_current_url", "") or "")
+        except Exception:
+            pass
 
         # score_candidate 期望 dict{文本: 权重}；配置里给的是 list，需要转成 dict，
         # 并与内置的 DEFAULT_BUTTON_TEXTS 合并（否则打分恒为 0）。
@@ -481,6 +572,64 @@ def _adapt_selenium_js(js: str, *args) -> str:
         for i, a in enumerate(args):
             text = text.replace(f"arguments[{i}]", _json_str(a))
     return text
+
+
+def _get_services_via_http(cfg, portal_url: str) -> list:
+    """直接调 InterFace.do?method=getServices 拿服务列表。
+
+    CDP 里页面 JS 还没跑完时 net_access_type 是空的，这里用 HTTP 补一次，
+    不依赖页面脚本（IP 直连，也不需要 DNS）。
+    """
+    try:
+        import requests
+        from urllib.parse import urlparse, urljoin
+    except Exception:
+        return []
+    url = urljoin(portal_url, "InterFace.do?method=getServices")
+    query = urlparse(portal_url).query
+    enc = _js_encode(_js_encode(query))
+    sess = requests.Session()
+    sess.trust_env = False
+    try:
+        resp = sess.post(url, data=("queryString=" + enc).encode("utf-8"),
+                         headers={
+                             "Content-Type":
+                                 "application/x-www-form-urlencoded; charset=UTF-8",
+                             "Referer": portal_url,
+                             "X-Requested-With": "XMLHttpRequest",
+                         }, timeout=(2, 4), allow_redirects=False)
+        text = (resp.content or b"").decode("utf-8", "replace")
+        info = json.loads(text)
+    except Exception as exc:
+        LOG.debug("getServices 请求/解析失败: %s (HTTP %s)", exc,
+                  getattr(locals().get("resp"), "status_code", "?"))
+        return []
+    if not isinstance(info, dict):
+        return []
+    blob = " ".join(str(v) for v in info.values() if isinstance(v, str))
+    services, seen = [], set()
+    import re as _re
+    for m in _re.finditer(r"""net_access_type[^>]*?value\s*=\s*["']([^"']+)["']""", blob):
+        v = m.group(1).strip()
+        if v and v not in seen:
+            seen.add(v)
+            services.append({"value": v})
+    for m in _re.finditer(r"""selectService\(\s*["']([^"']+)["']""", blob):
+        v = m.group(1).strip()
+        if v and v not in seen:
+            seen.add(v)
+            services.append({"value": v})
+    return services
+
+
+def _js_encode(text: str) -> str:
+    """与 auto_portal_auth._js_encode 同语义（避免循环导入）。"""
+    try:
+        from auto_portal_auth import _js_encode as _enc
+        return _enc(text)
+    except Exception:
+        from urllib.parse import quote
+        return quote(str(text), safe="")
 
 
 def _json_str(v: str) -> str:
